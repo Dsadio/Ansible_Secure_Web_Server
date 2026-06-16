@@ -1,0 +1,241 @@
+---
+# ============================================================
+# Playbook Ansible — Déploiement Apache + Durcissement + HTTPS
+# Projet : DevSecOps L3
+# ============================================================
+
+- name: Déploiement, durcissement d'Apache et sécurisation HTTPS
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Nom du bucket S3 récupéré depuis variable d'environnement Jenkins
+    logs_bucket_name: "{{ lookup('env', 'LOGS_BUCKET') | default('mon-bucket-logs', true) }}"
+    # Durée de validité du certificat auto-signé (jours)
+    ssl_cert_validity_days: 365
+    # HSTS : forcer HTTPS pendant 1 an
+    hsts_max_age: 31536000
+
+  tasks:
+    # ========================================
+    # 1. Préparation du système
+    # ========================================
+    - name: Mise à jour du cache apt
+      ansible.builtin.apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    # ========================================
+    # 2. Installation d'Apache
+    # ========================================
+    - name: Installation d'Apache et outils SSL
+      ansible.builtin.apt:
+        name:
+          - apache2
+          - apache2-utils
+          - openssl
+        state: present
+        update_cache: yes
+
+    # ========================================
+    # 3. Activation des modules nécessaires
+    # ========================================
+    - name: Activer le module SSL
+      community.general.apache2_module:
+        name: ssl
+        state: present
+      notify: restart apache
+
+    - name: Activer le module headers
+      community.general.apache2_module:
+        name: headers
+        state: present
+      notify: restart apache
+
+    - name: Activer le module rewrite
+      community.general.apache2_module:
+        name: rewrite
+        state: present
+      notify: restart apache
+
+    # ========================================
+    # 4. Désactivation des modules inutiles
+    # ========================================
+#    - name: Désactiver les modules Apache inutiles
+ #     community.general.apache2_module:
+  #      name: "{{ item }}"
+  #      state: absent
+  #    loop:
+  #      - autoindex
+   #     - status
+   #     - userdir
+    #    - cgi
+     #   - cgid
+     # notify: restart apache
+
+    # ========================================
+    # 5. Configuration des en-têtes de sécurité
+    # ========================================
+    - name: Déployer la configuration des en-têtes de sécurité
+      ansible.builtin.copy:
+        dest: /etc/apache2/conf-available/security-headers.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # HSTS : forcer HTTPS pendant 1 an (avec sous-domaines)
+          Header always set Strict-Transport-Security "max-age={{ hsts_max_age }}; includeSubDomains"
+          # Clickjacking : empêcher l'inclusion dans un frame externe
+          Header always set X-Frame-Options "SAMEORIGIN"
+          # MIME-sniffing : empêcher l'interprétation MIME abusive
+          Header always set X-Content-Type-Options "nosniff"
+          # XSS : activer le filtre cross-site scripting
+          Header always set X-XSS-Protection "1; mode=block"
+          # Referrer : limiter l'information envoyée aux sites externes
+          Header always set Referrer-Policy "strict-origin-when-cross-origin"
+          # Permissions : désactiver géolocalisation, micro, caméra
+          Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+          # Masquer les informations serveur
+          ServerTokens Prod
+          ServerSignature Off
+          TraceEnable Off
+      notify: restart apache
+
+    - name: Activer la configuration des en-têtes
+      ansible.builtin.command: a2enconf security-headers
+      changed_when: true
+      notify: restart apache
+
+    # ========================================
+    # 6. Personnalisation de la page d'accueil
+    # ========================================
+    - name: Supprimer la page par défaut d'Apache
+      ansible.builtin.file:
+        path: /var/www/html/index.html
+        state: absent
+
+    - name: Déployer la page d'accueil personnalisée
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/files/index.html"   # ← CORRECTION 1
+        dest: /var/www/html/index.html
+        owner: www-data
+        group: www-data
+        mode: '0644'
+
+    # ========================================
+    # 7. Sécurisation HTTPS — Certificat auto-signé
+    # ========================================
+    - name: Créer le répertoire SSL
+      ansible.builtin.file:
+        path: /etc/apache2/ssl
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Générer la clé privée RSA 2048 bits
+      ansible.builtin.command: >
+        openssl genrsa -out /etc/apache2/ssl/server.key 2048
+      args:
+        creates: /etc/apache2/ssl/server.key
+
+    - name: Générer le certificat auto-signé (validité {{ ssl_cert_validity_days }} jours)
+      ansible.builtin.command: >
+        openssl req -new -x509 -days {{ ssl_cert_validity_days }}
+        -key /etc/apache2/ssl/server.key
+        -out /etc/apache2/ssl/server.crt
+        -subj "/C=FR/ST=IDF/L=Paris/O=DevSecOps-L3/CN={{ ansible_host }}"
+      args:
+        creates: /etc/apache2/ssl/server.crt
+
+    - name: Déployer le VirtualHost SSL (HTTPS)
+      ansible.builtin.copy:
+        dest: /etc/apache2/sites-available/default-ssl.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          <VirtualHost _default_:443>
+              ServerAdmin webmaster@localhost
+              ServerName {{ ansible_host }}
+              DocumentRoot /var/www/html
+
+              # Activation SSL/TLS
+              SSLEngine on
+              SSLCertificateFile /etc/apache2/ssl/server.crt
+              SSLCertificateKeyFile /etc/apache2/ssl/server.key
+
+              # Durcissement SSL : protocoles modernes uniquement
+              SSLProtocol all -SSLv2 -SSLv3 -TLSv1 -TLSv1.1
+              # Chiffrements forts (rejet des NULL et MD5)
+              SSLCipherSuite HIGH:!aNULL:!MD5
+              # Forcer l'ordre des chiffrements côté serveur
+              SSLHonorCipherOrder on
+              # Désactiver la compression (attaques CRIME)
+              SSLCompression off
+              # Désactiver les tickets de session (perfect forward secrecy)
+              SSLSessionTickets off
+
+              # Logs
+              ErrorLog ${APACHE_LOG_DIR}/ssl_error.log
+              CustomLog ${APACHE_LOG_DIR}/ssl_access.log combined
+          </VirtualHost>
+      notify: restart apache
+
+    - name: Activer le site SSL
+      ansible.builtin.command: a2ensite default-ssl
+      changed_when: true
+      notify: restart apache
+
+    # ========================================
+    # 8. Forcer la redirection HTTP → HTTPS
+    # ========================================
+    - name: Déployer le VirtualHost HTTP (redirection 301 vers HTTPS)
+      ansible.builtin.copy:
+        dest: /etc/apache2/sites-available/000-default.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          <VirtualHost *:80>
+              ServerAdmin webmaster@localhost
+              ServerName {{ ansible_host }}
+              # Redirection permanente vers HTTPS
+              Redirect permanent / https://{{ ansible_host }}/
+          </VirtualHost>
+      notify: restart apache
+
+    # ========================================
+    # 9. Durcissement système
+    # ========================================
+    - name: Désactiver le shell de l'utilisateur www-data
+      ansible.builtin.user:
+        name: www-data
+        shell: /usr/sbin/nologin
+
+    # ========================================
+    # 10. Vérification finale
+    # ========================================
+    - name: Vérifier qu'Apache est démarré et activé
+      ansible.builtin.service:
+        name: apache2
+        state: started
+        enabled: yes
+        use: service
+
+    - name: Attendre qu'Apache écoute sur le port 443
+      ansible.builtin.wait_for:
+        port: 443
+        host: 0.0.0.0
+        timeout: 30
+
+  # ========================================
+  # Handlers
+  # ========================================
+  handlers:
+    - name: restart apache
+      ansible.builtin.service:
+        name: apache2
+        state: restarted
+        use: service
